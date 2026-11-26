@@ -107,8 +107,9 @@
         <div class="flex items-center gap-2">
             <label for="modeSel" class="text-xs font-bold text-slate-600">Межі місяців:</label>
             <select id="modeSel" onchange="rebuild()" class="border border-slate-300 rounded px-2 py-1 text-xs bg-white">
-                <option value="cal" selected>календарні — тижні частками за днями</option>
-                <option value="week">цілими тижнями — неділя біля кінця місяця</option>
+                <option value="week" selected>цілими тижнями — тиждень належить місяцю свого четверга</option>
+                <option value="fc">як у прогнозі 13 тижнів — M1 (T0–T3), M2 (T4–T7), M3 (T8–T12)</option>
+                <option value="cal">календарні — тижні частками за днями (оцінка)</option>
             </select>
         </div>
         <div class="flex items-center gap-2">
@@ -117,6 +118,9 @@
                 <option value="0">0</option><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option>
             </select>
         </div>
+        <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer" title="Якщо кінець місяця припадає на тиждень, податки та рента цього тижня належать місяцю, що закінчується (сплачуються до кінця місяця). Не діє в режимі «як у прогнозі».">
+            <input type="checkbox" id="taxExc" checked onchange="rebuild()"> Податки та рента — у місяці сплати
+        </label>
         <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
             <input type="checkbox" id="signed" checked onchange="render()"> Знаки: надходження «+», видатки «−»
         </label>
@@ -285,6 +289,7 @@ const ROWS2 = [
 ];
 const FLOW_IDS = ROWS.concat(ROWS2).filter(r => r.type === 'flow' || r.type === 'net').map(r => r.id);
 const BAL_IDS = ['balTotal', 'balAvail', 'balRestr', 'crDebt', 'piDebt', 'debtTotal'];
+const CASH_BAL = ['balTotal', 'balAvail', 'balRestr'];
 const CTRL = [{ id: 'cr', label: 'кредити', debt: 'crDebt', net: 'crNet' }, { id: 'pi', label: 'постімпорт', debt: 'piDebt', net: 'piNet' }];
 const UNITS = { uah: { k: 1, dec: 0, lbl: 'грн' }, th: { k: 1e3, dec: 0, lbl: 'тис. грн' }, mln: { k: 1e6, dec: 1, lbl: 'млн грн' } };
 const MONTHS = ["Січень","Лютий","Березень","Квітень","Травень","Червень","Липень","Серпень","Вересень","Жовтень","Листопад","Грудень"];
@@ -335,7 +340,7 @@ function buildCalendar(D, mode, nClosed) {
     const mk = (a, start, end, calEnd, pieces) => {
         const factDays = lastFactDay < start ? 0 : daysIncl(start, minIso(end, lastFactDay));
         const all = daysIncl(start, end);
-        return { key: `${a.y}-${String(a.m + 1).padStart(2, '0')}`, label: `${MONTHS[a.m]} ${a.y}`,
+        return { key: `${a.y}-${String(a.m + 1).padStart(2, '0')}`, ym: a, label: `${MONTHS[a.m]} ${a.y}`,
                  start, end, calEnd, pieces, balDate: end, factDays, fcDays: all - factDays,
                  partial: end < calEnd && calEnd > horizonEnd,
                  status: factDays === all ? 'fact' : factDays === 0 ? 'forecast' : 'mixed' };
@@ -351,10 +356,10 @@ function buildCalendar(D, mode, nClosed) {
             months.push(mk(a, cs, end, ce, pieces));
             a = nextYm(a);
         }
-    } else {
+    } else if (mode === 'week') {
         const lastFactSun = lastFactDay;
         const m0 = monthOfSunday(lastFactSun);
-        let a = monthEndPoint(m0) === lastFactSun ? m0 : prevYm(m0);     // останній закритий місяць
+        let a =monthEndPoint(m0) === lastFactSun ? m0 : prevYm(m0);     // останній закритий місяць
         if (nClosed === 0) a = nextYm(a); else for (let i = 1; i < nClosed; i++) a = prevYm(a);
         for (;;) {
             const start = isoAdd(monthEndPoint(prevYm(a)), 1);
@@ -367,6 +372,40 @@ function buildCalendar(D, mode, nClosed) {
             months.push(m);
             a = nextYm(a);
         }
+    } else {
+        // 'fc' — ті самі періоди, що у прогнозі 13 тижнів: закриті місяці (цілими тижнями),
+        // факт поточного місяця до зрізу, далі M1 = T0–T3, M2 = T4–T7, M3 = T8–T12
+        const lastFactSun = lastFactDay;
+        const m0 = monthOfSunday(lastFactSun);
+        const lastClosed = monthEndPoint(m0) === lastFactSun ? m0 : prevYm(m0);
+        const wholeWeeks = (start, end) => {
+            const p = []; for (let w = start; isoAdd(w, 6) <= end; w = isoAdd(w, 7)) p.push({ mon: w, k: 7 }); return p;
+        };
+        if (nClosed > 0) {
+            let a = lastClosed;
+            for (let i = 1; i < nClosed; i++) a = prevYm(a);
+            for (;;) {
+                const start = isoAdd(monthEndPoint(prevYm(a)), 1), end = monthEndPoint(a);
+                const m = mk(a, start, end, end, wholeWeeks(start, end));
+                m.calEnd = lastDay(a); m.weekEnd = end; m.partial = false;
+                months.push(m);
+                if (a.y === lastClosed.y && a.m === lastClosed.m) break;
+                a = nextYm(a);
+            }
+            const stubStart = isoAdd(monthEndPoint(lastClosed), 1);
+            if (stubStart <= lastFactDay) {
+                const cur = nextYm(lastClosed);
+                const m = mk(cur, stubStart, lastFactDay, lastFactDay, wholeWeeks(stubStart, lastFactDay));
+                m.key += '-fact'; m.label = `${MONTHS[cur.m]} ${cur.y}, факт до зрізу`; m.partial = false;
+                months.push(m);
+            }
+        }
+        [[0, 3], [4, 7], [8, FORECAST_KEYS.length - 1]].forEach(([t1, t2], i) => {
+            const start = isoAdd(D, t1 * 7), end = isoAdd(D, t2 * 7 + 6);
+            const m = mk(ymOf(start), start, end, end, wholeWeeks(start, end));
+            m.key = `M${i + 1}`; m.label = `M${i + 1} (T${t1}–T${t2})`; m.partial = false;
+            months.push(m);
+        });
     }
     return { D, mode, lastFactDay, horizonEnd, months, openDate: isoAdd(months[0].start, -1) };
 }
@@ -559,11 +598,41 @@ async function loadReport(anyIso) {
     await rebuild();
 }
 
+// =====================================================================
+// ВИНЯТОК: податки та рента сплачуються до кінця місяця.
+//  Тиждень, у який припадає кінець місяця, віддає свої податки (усі, вкл. ренту та податок на прибуток)
+//  повністю місяцю, що закінчується, = календарному місяцю понеділка тижня — незалежно від загального
+//  правила (частки за днями / четвер). Залишки (всього, доступні) на кінець місяця зменшуються на ці
+//  податки, щоб зміна залишків відповідала потокам. Не діє в режимі «як у прогнозі» (M1–M3 — не місяці).
+// =====================================================================
+const TAX_IDS = ['tax', 'oTax', 'oRent'];
+const TAX_PART = { opx: v => v.oTax + v.oRent, fcf: v => -(v.oTax + v.oRent + z(v.tax)) };   // податкова частина агрегатів
+const taxOf = v => v.oTax + v.oRent + z(v.tax);                                                  // усі податки тижня (сума видатків)
+const taxExcOn = () => CAL.mode !== 'fc' && document.getElementById('taxExc').checked;
+function mondaysIn(a) {                                   // понеділки календарного місяця a
+    const out = [], f = firstDay(a), l = lastDay(a);
+    for (let w = isoAdd(toMonday(f), toMonday(f) < f ? 7 : 0); w <= l; w = isoAdd(w, 7)) out.push(w);
+    return out;
+}
+// тижні з понеділком у місяці M, що закінчуються після дати залишку x: їхні податки сплачені до кінця M,
+// але в залишок на x увійшли лише частково (incl = частка днів до x)
+function taxTailWeeks(x, M) {
+    let w = toMonday(x); if (isoAdd(w, 6) <= x) w = isoAdd(w, 7);
+    const out = [], l = lastDay(M);
+    for (; w <= l; w = isoAdd(w, 7)) out.push({ mon: w, incl: w <= x ? daysIncl(w, x) / 7 : 0 });
+    return out;
+}
+const balMonth = (m, i) => i < 0 ? prevYm(CAL.months[0].ym) : m.ym;
+
 function neededSnapshots() {
     const weeks = new Set();
     const addBal = x => { const w = toMonday(x); weeks.add(w); if (dow(x) !== 0) weeks.add(isoAdd(w, -7)); };
     addBal(CAL.openDate);
     CAL.months.forEach(m => { m.pieces.forEach(p => weeks.add(p.mon)); addBal(m.balDate); });
+    if (taxExcOn()) {
+        CAL.months.forEach(m => mondaysIn(m.ym).forEach(w => weeks.add(w)));
+        taxTailWeeks(CAL.openDate, prevYm(CAL.months[0].ym)).forEach(t => weeks.add(t.mon));
+    }
     [...weeks].filter(w => w < D).forEach(w => weeks.add(isoAdd(w, -7)));     // попередній тиждень — для боргу постімпорту
     const dates = new Set([D]);
     weeks.forEach(w => { if (w < D) dates.add(isoAdd(w, 7)); });
@@ -643,10 +712,32 @@ function balAt(x) {
     return { ok: true, v, restrDerived: cw.v.restrDerived, interp: `${k}/7 тижня ${dm(w)}–${dm(isoAdd(w, 6))}`, missing: [] };
 }
 
+const balDiffOf = b => !b.ok || b.restrDerived || [b.v.balTotal, b.v.balAvail, b.v.balRestr].some(x => x == null)
+    ? null : b.v.balTotal - b.v.balAvail - b.v.balRestr;
+
+// коригування залишку на дату x: мінус податки місяця M, сплачені після x (до кінця M)
+function taxAdjBal(b, x, M) {
+    if (!taxExcOn() || !b.ok) return b;
+    let adj = 0; const missing = [];
+    taxTailWeeks(x, M).forEach(t => {
+        const cw = week(t.mon);
+        if (!cw.ok) { if (!cw.out) missing.push(cw); return; }
+        adj += taxOf(cw.v) * (1 - t.incl);
+    });
+    if (missing.length) return { ok: false, missing };
+    if (Math.abs(adj) < 1) return Object.assign({}, b, { taxAdj: 0 });
+    const v = Object.assign({}, b.v);
+    ['balTotal', 'balAvail'].forEach(id => { if (v[id] != null) v[id] -= adj; });
+    return Object.assign({}, b, { v, taxAdj: adj });
+}
+
 function aggregate() {
-    const ob = balAt(CAL.openDate);
+    const exc = taxExcOn();
+    const ob = taxAdjBal(balAt(CAL.openDate), CAL.openDate, balMonth(null, -1));
     const open = {};
     BAL_IDS.forEach(id => open[id] = ob.ok ? ob.v[id] : null);
+    open.balDiff = balDiffOf(ob);
+    open.taxAdj = ob.taxAdj || 0;
     const prev = Object.assign({}, open);
     const months = CAL.months.map(m => {
         const o = { missing: [], piFallback: false };
@@ -655,13 +746,30 @@ function aggregate() {
             const cw = week(p.mon);
             if (!cw.ok) { o.missing.push(cw); return; }
             if (cw.v.piCashFallback) o.piFallback = true;
-            FLOW_IDS.forEach(id => { const x = cw.v[id]; if (x != null) o[id] = (o[id] || 0) + x * p.k / 7; });
+            FLOW_IDS.forEach(id => {
+                if (exc && TAX_IDS.includes(id)) return;                          // податки — нижче, за місяцем сплати
+                let x = cw.v[id]; if (x == null) return;
+                if (exc && TAX_PART[id]) x -= TAX_PART[id](cw.v);
+                o[id] = (o[id] || 0) + x * p.k / 7;
+            });
         });
-        const b = balAt(m.balDate);
+        o.taxWeeks = [];
+        if (exc) mondaysIn(m.ym).forEach(w => {                                  // податки тижнів з понеділком у цьому місяці — повністю
+            const cw = week(w);
+            if (!cw.ok) { if (!cw.out) o.missing.push(cw); return; }
+            TAX_IDS.forEach(id => { const x = cw.v[id]; if (x != null) o[id] = (o[id] || 0) + x; });
+            Object.keys(TAX_PART).forEach(id => { if (cw.v[id] != null) o[id] = (o[id] || 0) + TAX_PART[id](cw.v); });
+            o.taxWeeks.push(w);
+        });
+        o.taxFromFc = m.status === 'fact' && o.taxWeeks.some(w => w >= D);
+        const b = taxAdjBal(balAt(m.balDate), m.balDate, m.ym);
+        o.taxAdj = b.taxAdj || 0;
         BAL_IDS.forEach(id => o[id] = b.ok ? b.v[id] : null);
         o.balMissing = b.missing;
         o.restrDerived = !!b.restrDerived;
-        o.balCheckFail = m.pieces.some(p => { const w = week(p.mon); return w.ok && w.v.balCheckFail; });
+        // перевірка «всього = доступні + обмежені» — саме на дату залишку періоду, а не по будь-якому тижню місяця
+        o.balDiff = balDiffOf(b);
+        o.balCheckFail = o.balDiff != null && Math.abs(o.balDiff) >= 1;
         o.balDelta = o.balTotal != null && prev.balTotal != null ? o.balTotal - prev.balTotal : null;
         o.ctrl = {};
         CTRL.forEach(c => {
@@ -707,7 +815,7 @@ function fmtNum(x) {
     return (x < 0 ? '−' : '') + Math.abs(x).toLocaleString('uk-UA', { minimumFractionDigits: u.dec, maximumFractionDigits: u.dec }).replace(/[\u202F\u00A0]/g, ' ');
 }
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const isWeekMode = () => CAL.mode === 'week';
+const isWeekMode = () => CAL.mode !== 'cal';   // цілі тижні: 'week' і 'fc'
 const factTxt = m => isWeekMode() ? `факт ${m.factDays / 7} + прогноз ${m.fcDays / 7} тиж.` : `факт ${m.factDays} + прогноз ${m.fcDays} дн.`;
 const statusTxt = m => (m.partial ? 'неповний, ' : '') + (m.status === 'fact' ? 'факт' : m.status === 'mixed' ? factTxt(m) : 'прогноз');
 const statusBadge = m => (m.partial ? `<span class="badge b-part">неповний</span> ` : '') +
@@ -725,13 +833,20 @@ function monthRowsHtml(rows) {
         h += `<tr class="lvl${r.lvl} ${r.sep ? 'sep' : ''} ${r.cls || ''}"><td>${esc(r.label)}` +
              (r.id === 'balRestr' && AGG.months.some(m => m.restrDerived) ? ' <span class="text-[9px] text-amber-600">(розрах.: всього − доступні)</span>' : '') + `</td>`;
         const openVal = r.type === 'bal' ? AGG.open[r.id] : null;
-        const openTip = r.type === 'bal' && !AGG.openOk ? ` title="Немає даних: ${esc(missTip(AGG.openMissing))}"` : '';
-        h += `<td class="c-open ${r.type === 'bal' && openVal == null ? 'na' : ''}"${openTip}>${r.type === 'bal' ? fmtNum(shown(r, openVal)) : ''}</td>`;
+        const openTip = r.type === 'bal' && !AGG.openOk ? ` title="Немає даних: ${esc(missTip(AGG.openMissing))}"`
+            : (r.id === 'balTotal' || r.id === 'balAvail') && Math.abs(AGG.open.taxAdj) >= 1
+            ? ` title="з урахуванням податків, сплачених до кінця місяця: ${esc(fmtNum(shown({ type: 'bal' }, -AGG.open.taxAdj)))}"` : '';
+        const openWarn = CASH_BAL.includes(r.id) && AGG.open.balDiff != null && Math.abs(AGG.open.balDiff) >= 1;
+        h += `<td class="c-open ${r.type === 'bal' && openVal == null ? 'na' : ''} ${openWarn ? 'warn' : ''}"${openTip}>${r.type === 'bal' ? fmtNum(shown(r, openVal)) : ''}</td>`;
         AGG.months.forEach((a, i) => {
             const m = CAL.months[i], v = a[r.id];
             const miss = r.type === 'bal' ? a.balMissing : (r.type === 'delta' ? [] : a.missing.filter(x => !x.out));
-            const warn = miss.length || (r.type === 'bal' && a.balCheckFail) || (r.id === 'piNet' && a.piFallback);
+            const cashBal = CASH_BAL.includes(r.id) && a.balCheckFail;
+            const warn = miss.length || cashBal || (r.id === 'piNet' && a.piFallback);
             const tips = [miss.length ? 'Немає даних: ' + missTip(miss) : '',
+                          (r.id === 'balTotal' || r.id === 'balAvail') && Math.abs(a.taxAdj) >= 1 ? `з урахуванням податків, сплачених до ${dmy(lastDay(m.ym))}: ${fmtNum(shown({ type: 'bal' }, -a.taxAdj))}` : '',
+                          (TAX_IDS.includes(r.id) || TAX_PART[r.id]) && a.taxWeeks.length ? `податки — тижні з понеділком у місяці: ${a.taxWeeks.map(dm).join(', ')}` : '',
+                          cashBal ? `залишки всього ≠ доступні + обмежені на ${dmy(m.balDate)} (різниця ${fmtNum(shown({ type: 'bal' }, a.balDiff))})` : '',
                           r.id === 'piNet' && a.piFallback ? 'частина фактичних тижнів — за випискою, без зміни боргу' : ''].filter(Boolean).join(' | ');
             h += `<td class="${colCls(m)} ${v == null ? 'na' : ''} ${warn ? 'warn' : ''}"${tips ? ` title="${esc(tips)}"` : ''}>${fmtNum(shown(r, v))}</td>`;
         });
@@ -748,12 +863,13 @@ function render() {
     document.getElementById('hdrSub').textContent =
         `Зріз прогнозу ${dmy(D)} (тиждень ${dm(D)}–${dmy(isoAdd(D, 6))}). ` +
         `Факт — по ${dmy(CAL.lastFactDay)}, прогноз — ${dmy(D)}–${dmy(CAL.horizonEnd)}. ` +
-        (isWeekMode() ? 'Місяці — цілими тижнями.' : 'Місяці — календарні.');
+        ({ week: 'Місяці — цілими тижнями.', fc: 'Періоди — як у прогнозі 13 тижнів (M1–M3).', cal: 'Місяці — календарні, тижні частками за днями (оцінка).' })[CAL.mode];
     document.getElementById('hdrUnit').innerHTML = `${u.lbl}<br>` +
         (document.getElementById('signed').checked ? 'надходження «+», видатки «−»' : 'потоки за модулем');
 
     const thead = `<thead><tr><th>Показник</th><th class="c-open">Початок</th>` +
-        CAL.months.map(m => `<th class="${colCls(m)}">${m.label}<br>${statusBadge(m)}</th>`).join('') + `</tr>` +
+        CAL.months.map((m, i) => `<th class="${colCls(m)}">${m.label}<br>${statusBadge(m)}` +
+            (AGG.months[i].taxFromFc ? ` <span class="badge b-fc" title="податки тижня, що містить кінець місяця, — з прогнозу">податки — прогноз</span>` : '') + `</th>`).join('') + `</tr>` +
         `<tr><th></th><th class="c-open">на ${dmy(CAL.openDate)}</th>` +
         CAL.months.map(m => `<th class="${colCls(m)}">${periodTxt(m)}` +
             (m.partial ? `<br>горизонт до ${dmy(CAL.horizonEnd)}`
@@ -770,14 +886,22 @@ function render() {
         });
         h += `</tr>`;
     });
+    if (document.getElementById('showCtrl').checked) {
+        const cellB = (v, cls) => `<td class="${cls} ${v == null ? 'na' : Math.abs(v) >= 1 ? 'bad' : 'ok'}" title="${v == null ? 'недостатньо даних / обмежені розраховані' : Math.abs(v) >= 1 ? 'всього ≠ доступні + обмежені' : 'сходиться'}">${v == null ? '–' : Math.abs(v) < 1 ? '✓' : fmtNum(shown({ type: 'bal' }, v))}</td>`;
+        h += `<tr class="ctrl"><td>контроль залишків: всього − доступні − обмежені</td>${cellB(AGG.open.balDiff, 'c-open')}` +
+             AGG.months.map((a, i) => cellB(a.balDiff, colCls(CAL.months[i]))).join('') + `</tr>`;
+    }
     document.getElementById('monthTable').innerHTML = h + '</tbody>';
     document.getElementById('directTable').innerHTML = thead + monthRowsHtml(ROWS2) + '</tbody>';
 
     const nm = id => cur.nodes[id] ? `«${esc(cur.nodes[id].name)}»` : 'не знайдено';
     document.getElementById('note').innerHTML =
-        (isWeekMode()
-            ? 'Межі місяців — цілими тижнями: кінець місяця = неділя, найближча до останнього календарного дня; потоки — сума тижнів, залишки — на кінець останнього тижня. '
-            : 'Межі місяців — календарні: потоки тижнів, що перетинають межу місяця, діляться пропорційно дням; залишки та борг на останній день місяця — інтерполяція між кінцями тижнів. ') +
+        ({ week: 'Межі місяців — цілими тижнями: тиждень належить місяцю, в якому його четвер (кінець місяця = неділя, найближча до останнього календарного дня); потоки — сума тижнів, залишки — фактичні на кінець останнього тижня. ',
+           fc: 'Періоди — як у прогнозі 13 тижнів: закриті місяці цілими тижнями, факт поточного місяця до зрізу, далі M1 = T0–T3, M2 = T4–T7, M3 = T8–T12; суми мають збігатися з колонками M1–M3 прогнозу. ',
+           cal: '<b class="text-amber-700">Оцінка:</b> межі місяців календарні, потоки тижнів, що перетинають межу місяця, діляться пропорційно дням (разовий платіж тижня, напр. рента чи зарплата, розмазується на два місяці); залишки та борг на останній день місяця — інтерполяція між кінцями тижнів. Для звірки з джерелом використовуйте режим «цілими тижнями» або «як у прогнозі». ' })[CAL.mode] +
+        (taxExcOn() ? '<b>Виняток для податків:</b> якщо кінець місяця припадає на тиждень, податки цього тижня (усі, вкл. ренту та податок на прибуток) повністю відносяться до місяця, що закінчується, бо сплачуються до кінця місяця; ' +
+            'залишки (всього, доступні) на кінець місяця відповідно зменшено на ці податки. Це стосується рядків «Податок на прибуток», «податки», «рентна плата» та агрегатів, що їх містять. '
+          : CAL.mode === 'fc' ? 'Виняток для податків у режимі «як у прогнозі» не застосовується — періоди збігаються з M1–M3 прогнозу. ' : '') +
         `Факт тижня — колонка ${esc(cur.factKey || 'Tm1_fact')} зрізу наступного понеділка, прогноз — T0–T12 зрізу ${dmy(D)}. ` +
         `CAPEX = ${nm('capex')}. «Залучення боргу» — чисте: (6.1.1 − 6.2.1) + (6.1.3 − 6.2.3); у фактичних тижнях постімпорт — зміна ${nm('piDebt')}, бо безготівкове фінансування не потрапляє у виписку. ` +
         `«Дивіденди / обслуговування боргу» = дивіденди (6.2.14–6.2.16) + відсотки 6.2.2 + комісії 6.2.11, 6.2.12; тіло кредитів і постімпорту сюди не входить. ` +
@@ -863,6 +987,8 @@ function tableAoa() {
     const body = rowsAoa(ROWS);
     const ctrl = CTRL.map(c => [`контроль ${c.label}: Δ боргу − чисте залучення`, null,
         ...AGG.months.map(a => a.ctrl[c.id] == null ? null : shown({ type: 'net' }, a.ctrl[c.id]))]);
+    ctrl.push(['контроль залишків: всього − доступні − обмежені', shown({ type: 'bal' }, AGG.open.balDiff),
+        ...AGG.months.map(a => shown({ type: 'bal' }, a.balDiff))]);
     return [hdr1, hdr2, hdr3, ...body, ...ctrl, [], ['Прямий CF (казначейство)'], ...rowsAoa(ROWS2)];
 }
 
@@ -873,7 +999,7 @@ function exportXlsx() {
     const wb = XLSX.utils.book_new();
     const aoa = [[`Показники грошового потоку на кінець місяця, ${u.lbl}`],
                  [`Зріз прогнозу ${dmy(D)}; факт по ${dmy(CAL.lastFactDay)}; ` +
-                  (isWeekMode() ? 'місяці цілими тижнями; ' : 'календарні місяці; ') +
+                  ({ week: 'місяці цілими тижнями; ', fc: 'періоди M1–M3 як у прогнозі 13 тижнів; ', cal: 'календарні місяці (частки тижнів за днями); ' })[CAL.mode] +
                   (document.getElementById('signed').checked ? 'надходження «+», видатки «−»' : 'потоки за модулем')], [], ...tableAoa()];
     const ws1 = XLSX.utils.aoa_to_sheet(aoa);
     ws1['!cols'] = [{ wch: 60 }, ...aoa[3].slice(1).map(() => ({ wch: 20 }))];

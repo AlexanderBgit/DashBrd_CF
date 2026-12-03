@@ -1,0 +1,229 @@
+/* ═══════════════════════════════════════════════════════════════════════════════
+   F13 · Розрахунок буфера ліквідності + постатейні середньодобові витрати
+   за останні N місяців (за замовчуванням 4).
+
+   ЗАПУСК:
+   1. Відкрити дашборд F13 (cf/f13w.html), дочекатися завантаження звіту.
+   2. F12 → Console → вставити весь цей файл → Enter.
+   3. Результат: таблиці в консолі + файл F13_buffer_expenses_<дата>.xlsx.
+
+   Використовує функції самої сторінки: fetchFlowForDate, findSnapshotNode,
+   isSnapshotFilled, snapshotKpiValues, resolveBaseMln, getMlnValue,
+   MONTHLY_DAILY_EXPENSE_UAH, DT, XLSX, currentReportDate.
+   Нічого не записує в SharePoint, лише читає через потік GET_METRICS.
+   ═══════════════════════════════════════════════════════════════════════════════ */
+(async function f13BufferExpenses(MONTHS = 4, MAX_DEPTH = 3) {
+    const MLN = 1e6;
+    const pad = n => String(n).padStart(2, '0');
+    const mk = a => `${a.y}-${pad(a.m + 1)}`;
+    const r1 = v => (v == null || !isFinite(v)) ? null : Math.round(v * 10) / 10;
+    const norm = s => String(s || '').toLowerCase().replace(/[’'`ʼ]/g, "'").trim();
+
+    // Значення вузла в гривнях (без округлення до млн, як у getMlnValue)
+    const raw = (node, key) => {
+        if (!node || !node.values) return null;
+        let v = node.values[key];
+        if (v == null || v === '') return null;
+        if (typeof v === 'string') {
+            v = v.replace(/[\s   ]/g, '').replace(/−/g, '-');
+            v = (v.includes('.') && v.includes(',')) ? v.replace(/,/g, '') : v.replace(',', '.');
+        }
+        const n = Number(v);
+        return isFinite(n) ? n : null;
+    };
+    const cashNode = tree => findSnapshotNode(tree, "Доступні залишки") || findSnapshotNode(tree, "Залишки доступні до використання");
+    const tm1KeyOf = tree => {
+        const v = (cashNode(tree) || {}).values || {};
+        return v.Tm1_fact !== undefined ? 'Tm1_fact' : (v.Tm1_forecast !== undefined ? 'Tm1_forecast' : 'T0');
+    };
+
+    // ── 1. Вікно: останні MONTHS місяців за календарем trends
+    //    (тиждень Т-1 звіту належить місяцю своєї неділі — так само, як режим «З початку місяця»)
+    const repIso = currentReportDate;
+    const lastMon = DT.toMonday(repIso);
+    const monthOfReport = iso => mk(DT.monthOfSunday(DT.add(iso, -1)));
+    const months = [];
+    let m = DT.monthOfSunday(DT.add(lastMon, -1));
+    for (let i = 0; i < MONTHS; i++) { months.unshift(mk(m)); m = DT.prevYm(m); }
+
+    const mondays = [];
+    for (let i = 0; i < MONTHS * 5 + 2; i++) {
+        const d = DT.add(lastMon, -7 * i);
+        if (months.includes(monthOfReport(d))) mondays.push(d);
+    }
+    mondays.reverse();
+    console.log(`[F13] Місяці: ${months.join(', ')} · зрізів до перевірки: ${mondays.length}`);
+
+    // ── 2. Завантаження зрізів (порціями по 3, щоб не перевантажувати потік)
+    const entries = {};
+    for (let i = 0; i < mondays.length; i += 3) {
+        const part = mondays.slice(i, i + 3);
+        const res = await Promise.all(part.map(d => fetchFlowForDate(d)));
+        part.forEach((d, j) => entries[d] = res[j]);
+        console.log(`[F13] завантажено ${Math.min(i + 3, mondays.length)}/${mondays.length}`);
+    }
+
+    // ── 3. Розбір кожного тижня
+    const OUT_ROOTS = ["Всього витрат (1+2+3+4+5)", "Всього видатків"];
+    const FALLBACK_SECTIONS = ["Обов’язкові платежі", "Переробка", "Комерційний оборотний капітал", "Стратегічні інвестиції", "Інші видатки"];
+
+    const weeks = [], skipped = [], articleOrder = [], articleMeta = {}, dupWarnings = new Set();
+
+    const walk = (node, path, lvl, out) => {
+        if (lvl > MAX_DEPTH) return;
+        (node.children || []).forEach(ch => {
+            const p = path.concat(String(ch.name || '').trim());
+            out.push({ path: p, lvl, node: ch });
+            walk(ch, p, lvl + 1, out);
+        });
+    };
+
+    for (const d of mondays) {
+        const e = entries[d];
+        if (!e || e.error) { skipped.push({ Дата: DT.dmy(d), Причина: e ? `помилка потоку: ${e.error}` : 'немає відповіді' }); continue; }
+        if (!e.snap || !e.dateOk) { skipped.push({ Дата: DT.dmy(d), Причина: 'немає зрізу на цю дату' }); continue; }
+        if (!isSnapshotFilled(e.snap)) { skipped.push({ Дата: DT.dmy(d), Причина: 'зріз не заповнений (факт Т-1 = 0)' }); continue; }
+
+        const tree = e.snap.tree, k = tm1KeyOf(tree);
+        const root = OUT_ROOTS.map(n => findSnapshotNode(tree, n)).find(Boolean);
+
+        // Статті: діти кореня «Всього витрат»; якщо їх немає — 5 розділів за назвою
+        let items = [];
+        if (root && root.children && root.children.length) walk(root, [], 1, items);
+        else FALLBACK_SECTIONS.forEach(n => {
+            const nd = findSnapshotNode(tree, n);
+            if (!nd) return;
+            items.push({ path: [nd.name], lvl: 1, node: nd });
+            walk(nd, [nd.name], 2, items);
+        });
+
+        const vals = {};
+        items.forEach(it => {
+            const key = it.path.join(' › ');
+            if (!articleMeta[key]) { articleMeta[key] = { lvl: it.lvl, name: it.path[it.path.length - 1] }; articleOrder.push(key); }
+            const v = raw(it.node, k);
+            if (v != null) vals[key] = (vals[key] || 0) + v;
+            // Перевірка подвійного рахунку у формулі сторінки (extractSnapshotWeeklyExpenses)
+            const nm = norm(it.node.name);
+            if (/заробітна плата|^енергія|місцеві податки/.test(nm) && it.path.slice(0, -1).some(p => norm(p).includes("обов'язкові платежі")))
+                dupWarnings.add(it.node.name);
+        });
+
+        // Визначення витрат, які використовує сама сторінка
+        const kpi = snapshotKpiValues(e.snap);                       // weeklyExp = визначення A (refineKpisAndBuffer)
+        const n = nm => findSnapshotNode(tree, nm);
+        let defB = Math.abs(getMlnValue(n("Обов’язкові платежі") || n("Обов'язкові платежі"), k))
+                 + Math.abs(getMlnValue(n("Переробка"), k)) + Math.abs(getMlnValue(n("Комерційний оборотний капітал"), k));
+        if (defB === 0) defB = Math.abs(getMlnValue(root, k));          // визначення B (processSnapshotJson)
+
+        const { base, src } = await resolveBaseMln(d);                 // база, яку реально бере дашборд
+        weeks.push({
+            iso: d, month: monthOfReport(d), key: k,
+            from: DT.add(d, -7), to: DT.add(d, -1),
+            avail: kpi.avail, cash: kpi.avail - kpi.cred, cred: kpi.cred,
+            totalOut: root ? raw(root, k) : null,
+            defA: kpi.weeklyExp, defB,
+            base, baseSrc: src,
+            buffer: base > 0 ? Math.round(kpi.avail / base) : null,
+            vals
+        });
+    }
+
+    if (!weeks.length) { console.error('[F13] Жодного заповненого зрізу у вікні. Пропуски:', skipped); return; }
+
+    // ── 4. Агрегація по місяцях
+    const byMonth = {};
+    months.forEach(mo => byMonth[mo] = weeks.filter(w => w.month === mo));
+    const days = mo => byMonth[mo].length * 7;
+    const avgDaily = (mo, getter) => {
+        const ws = byMonth[mo]; if (!ws.length) return null;
+        return Math.abs(ws.reduce((s, w) => s + (getter(w) || 0), 0)) / days(mo);
+    };
+
+    // Аркуш 1: постатейні середньодобові, млн грн/день
+    const articleRows = articleOrder.map(key => {
+        const meta = articleMeta[key];
+        const row = { 'Рівень': meta.lvl, 'Стаття': '   '.repeat(meta.lvl - 1) + meta.name, 'Шлях': key };
+        months.forEach(mo => row[mo] = r1(avgDaily(mo, w => w.vals[key] != null ? w.vals[key] / MLN : 0)));
+        const all = months.map(mo => row[mo]).filter(v => v != null);
+        row[`Середнє ${MONTHS} міс.`] = all.length ? r1(all.reduce((a, b) => a + b, 0) / all.length) : null;
+        return row;
+    });
+    const totalRow = { 'Рівень': 0, 'Стаття': 'ВСЬОГО ВИТРАТ (факт Т-1)', 'Шлях': '' };
+    months.forEach(mo => totalRow[mo] = r1(avgDaily(mo, w => w.totalOut != null ? w.totalOut / MLN : 0)));
+    const tv = months.map(mo => totalRow[mo]).filter(v => v != null);
+    totalRow[`Середнє ${MONTHS} міс.`] = tv.length ? r1(tv.reduce((a, b) => a + b, 0) / tv.length) : null;
+    const weeksRow = { 'Рівень': '', 'Стаття': 'Тижнів у розрахунку', 'Шлях': '' };
+    months.forEach(mo => weeksRow[mo] = byMonth[mo].length);
+    articleRows.unshift(totalRow);
+    articleRows.push(weeksRow);
+
+    // Аркуш 2: буфер по датах звіту (як рахує дашборд)
+    const bufferRows = weeks.map(w => ({
+        'Дата звіту': DT.dmy(w.iso),
+        'Тиждень Т-1': `${DT.dm(w.from)}–${DT.dm(w.to)}`,
+        'Місяць': w.month,
+        'Колонка': w.key,
+        'Грошові залишки, млн': w.cash,
+        'Кредитні лінії, млн': w.cred,
+        'Доступна ліквідність, млн': w.avail,
+        'База, млн/день': r1(w.base),
+        'Джерело бази': w.baseSrc === 'month' ? 'MONTHLY_DAILY_EXPENSE / потік' : 'ковзне середнє 4 тижнів (визн. A)',
+        'Буфер (дашборд), днів': w.buffer,
+        'Витрати тижня A, млн': w.defA,
+        'Витрати тижня B, млн': w.defB,
+        'Всього витрат тижня, млн': w.totalOut != null ? Math.round(Math.abs(w.totalOut) / MLN) : null
+    }));
+
+    // Аркуш 3: звірка баз по місяцях
+    const checkRows = months.map(mo => {
+        const ws = byMonth[mo], last = ws[ws.length - 1];
+        const fact = avgDaily(mo, w => w.totalOut != null ? w.totalOut / MLN : 0);
+        const cnst = MONTHLY_DAILY_EXPENSE_UAH[mo] != null ? MONTHLY_DAILY_EXPENSE_UAH[mo] / MLN : null;
+        const a = avgDaily(mo, w => w.defA), b = avgDaily(mo, w => w.defB);
+        return {
+            'Місяць': mo, 'Тижнів': ws.length,
+            'Всього витрат факт, млн/день': r1(fact),
+            'Константа в коді, млн/день': r1(cnst),
+            'Визначення A, млн/день': r1(a),
+            'Визначення B, млн/день': r1(b),
+            'Ліквідність на останній звіт, млн': last ? last.avail : null,
+            'Буфер на базі «Всього витрат», днів': (last && fact) ? Math.round(last.avail / fact) : null,
+            'Буфер на базі константи, днів': (last && cnst) ? Math.round(last.avail / cnst) : null,
+            'Буфер у дашборді, днів': last ? last.buffer : null
+        };
+    });
+
+    // Аркуш 4: сирі тижневі значення
+    const rawRows = [];
+    weeks.forEach(w => articleOrder.forEach(key => {
+        if (w.vals[key] == null) return;
+        rawRows.push({ 'Дата звіту': DT.dmy(w.iso), 'Місяць': w.month, 'Рівень': articleMeta[key].lvl, 'Стаття': key, 'Факт тижня, млн': r1(w.vals[key] / MLN) });
+    }));
+
+    // ── 5. Вивід
+    console.log('%c[F13] Постатейні середньодобові витрати, млн грн/день', 'font-weight:bold');
+    console.table(articleRows.map(({ Шлях, ...r }) => r));
+    console.log('%c[F13] Буфер ліквідності по датах звіту', 'font-weight:bold');
+    console.table(bufferRows);
+    console.log('%c[F13] Звірка баз', 'font-weight:bold');
+    console.table(checkRows);
+    if (skipped.length) { console.warn('[F13] Пропущені дати:'); console.table(skipped); }
+    if (dupWarnings.size) console.warn(`[F13] УВАГА: «${[...dupWarnings].join('», «')}» є дочірніми до «Обов’язкові платежі», а формула extractSnapshotWeeklyExpenses додає їх ще раз → визначення A завищене.`);
+
+    const wb = XLSX.utils.book_new();
+    const add = (rows, name, widths) => {
+        const ws = XLSX.utils.json_to_sheet(rows);
+        if (widths) ws['!cols'] = widths.map(w => ({ wch: w }));
+        XLSX.utils.book_append_sheet(wb, ws, name);
+    };
+    add(articleRows, 'Середньодобові_по_статтях', [7, 48, 60].concat(months.map(() => 11), [14]));
+    add(bufferRows, 'Буфер_по_датах', [12, 14, 9, 12, 14, 14, 16, 12, 32, 12, 14, 14, 16]);
+    add(checkRows, 'Звірка_баз', [9, 8, 18, 18, 16, 16, 18, 20, 18, 14]);
+    add(rawRows, 'Тижні_сирі', [12, 9, 7, 70, 14]);
+    add(skipped.length ? skipped : [{ Дата: '—', Причина: 'пропусків немає' }].concat(
+        dupWarnings.size ? [{ Дата: 'УВАГА', Причина: `Подвійний рахунок у визначенні A: ${[...dupWarnings].join(', ')}` }] : []), 'Пропуски', [12, 80]);
+    XLSX.writeFile(wb, `F13_buffer_expenses_${repIso}.xlsx`);
+    console.log(`[F13] Готово: F13_buffer_expenses_${repIso}.xlsx`);
+    return { months, weeks, articleRows, bufferRows, checkRows, skipped };
+})();
